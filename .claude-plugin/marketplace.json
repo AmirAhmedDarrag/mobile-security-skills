@@ -1,0 +1,12 @@
+{
+  "name": "mobile-security-skills",
+  "description": "Skills that audit and fix mobile app security.",
+  "owner": { "name": "AmirAhmedDarrag" },
+  "plugins": [
+    {
+      "name": "mobile-security",
+      "source": "./",
+      "description": "Audit and fix security problems in Flutter, Android, iOS and React Native apps."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "name": "mobile-security",
+  "displayName": "Mobile Security",
+  "version": "0.1.0",
+  "description": "Audit and fix security problems in Flutter, Android, iOS and React Native apps.",
+  "author": { "name": "AmirAhmedDarrag", "url": "https://github.com/AmirAhmedDarrag" },
+  "homepage": "https://github.com/AmirAhmedDarrag/mobile-security-skills",
+  "repository": "https://github.com/AmirAhmedDarrag/mobile-security-skills",
+  "license": "MIT",
+  "keywords": ["security", "mobile", "flutter", "android", "ios", "react-native", "owasp", "masvs"]
+}

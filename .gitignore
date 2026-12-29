@@ -1,0 +1,5 @@
+.DS_Store
+__pycache__/
+*.pyc
+mobile-security-report.md
+mobile-security-backend-report.md
