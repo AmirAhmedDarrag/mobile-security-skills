@@ -37,7 +37,9 @@ The JSON output has:
 
 - `stacks`: what the project is built with
 - `leads`: suspicious lines, each tied to a check ID. **Leads are not findings.** They come from pattern matching and include false positives.
+- Extra fields on a lead: `context` says why the file probably does not ship, `key_type` marks a known test or sample key, and `commit` means the lead comes from Git history and is no longer in a tracked file that ships. Cite those as `commit:path:line`.
 - `lead_counts`: totals per check. If a count is larger than the number of leads shown, the list was capped; rerun with `--max-per-check`.
+- `notes`: what was skipped. "history incomplete" means old commits were not fully checked, so say so in the report.
 - `signals`: whether protections such as pinning or secure storage appear in the code. A `false` means the pattern was not found, not that the protection is certainly missing.
 
 ### 2. Learn the app

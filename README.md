@@ -71,7 +71,7 @@ Each check is mapped to [OWASP MASVS](https://mas.owasp.org/MASVS/). The full li
 
 ## The scanner
 
-The audit starts with [scan.py](skills/mobile-security-audit/scripts/scan.py), which gives the agent places to look. It needs Python 3.9 or later and nothing else, makes no network calls, does not change your project, and masks the secrets it recognizes. You can run it on its own:
+The audit starts with [scan.py](skills/mobile-security-audit/scripts/scan.py), which gives the agent places to look. It needs Python 3.9 or later and nothing else, makes no network calls, does not change your project, and masks the secrets it recognizes. It also reads the Git history for secrets that were deleted later, and labels known test and sample keys instead of hiding them. A shallow or partial clone limits this, and the output says so. You can run it on its own:
 
 ```bash
 python3 skills/mobile-security-audit/scripts/scan.py path/to/app

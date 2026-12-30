@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Find leads for a mobile security audit.
 
-Reads source files and prints JSON. It makes no network calls, writes no files
+Reads source files and Git history and prints JSON. It makes no network calls, writes no files
 and masks secrets. Its output is a list of places to look, not a list of bugs.
 
 Usage: python3 scan.py <project-root> [--max-per-check N]
@@ -13,9 +13,11 @@ import plistlib
 import re
 import subprocess
 import sys
+import threading
+import time
 import xml.etree.ElementTree as ET
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 SKIP_DIRS = {
     ".git", ".dart_tool", ".gradle", ".idea", ".expo", ".symlinks", ".venv", "venv",
@@ -30,6 +32,7 @@ CONFIG_EXT = {
 }
 KEYSTORE_EXT = {".jks", ".keystore", ".p12", ".pfx", ".p8", ".mobileprovision"}
 MAX_BYTES = 2_000_000
+HISTORY_SECONDS = 60  # in total; agents often stop a command after two minutes
 JS = {".js", ".jsx", ".ts", ".tsx"}
 JVM = {".kt", ".java"}
 APPLE = {".swift", ".m", ".mm"}
@@ -76,12 +79,71 @@ SENSITIVE = (
 )
 
 
+# Values that providers mark as unable to touch real data. Words such as "fake"
+# are not enough: people write them next to live keys too.
+KEY_TYPES = [
+    ("provider test key", re.compile(r"^[sr]k_test_")),
+    ("documentation sample", re.compile(r"^(?:AKIA|ASIA)[0-9A-Z]{9}EXAMPLE$")),
+]
+
+
+def key_type(values):
+    """Label a lead only when every value behind it is a known test or sample key."""
+    labels = [next((label for label, rx in KEY_TYPES if rx.search(v)), None) for v in values]
+    return labels[0] if labels and all(labels) else None
+
+
+def find_secrets(line, known_only=False, bare_ok=False):
+    """Return (check, note, value) for each secret-looking value in a line."""
+    found = [(check, name, m[0]) for check, name, rx in SECRETS for m in rx.finditer(line)]
+    if found or known_only:
+        return found
+    match = ASSIGN_QUOTED.search(line)
+    value = match[3] if match else None
+    if not match and bare_ok:
+        match = ASSIGN_BARE.search(line)
+        value = match[2] if match else None
+    if not value or PLACEHOLDER.search(value):
+        return []
+    if WORDY.match(value) and not (bare_ok and len(value) >= 6 and " " not in value):
+        return []
+    if VERSION.match(value) or value.startswith(("http://", "https://", "/", "assets/", "@", "$")):
+        return []
+    check = "SIGN-1" if re.search(r"(?i)store_?password|key_?password", match[1]) else "SEC-1"
+    return [(check, f"hardcoded value for '{match[1]}'", value)]
+
+
+def secret_options(rel):
+    """How strictly to match in this file: documents and translations only get known key formats."""
+    path = PurePosixPath(rel)
+    document = path.suffix in {".md", ".html"} and "assets" not in path.parts
+    return {
+        "known_only": bool(document or TRANSLATION.search(rel)),
+        "bare_ok": path.name.startswith(".env") or path.suffix in {".env", ".properties", ".xcconfig"},
+    }
+
+
+def identity(note, value, rel, line):
+    """What makes two hits the same secret. A private key matches on its header, which is always the same."""
+    return (line.strip(), rel) if note == "private key" else value
+
+
+def sensitive_file(path):
+    """Return (check, description) for files that should never be committed, or None."""
+    if path.suffix in KEYSTORE_EXT or path.name in ("key.properties", "keystore.properties"):
+        return "SIGN-1", "signing file"
+    if re.fullmatch(r"\.env(?:\..+)?|.+\.env", path.name) and not re.search(r"example|sample|template", path.name):
+        return "SEC-3", "environment file"
+    return None
+
+
 def redact(value):
     return value[:4] + "***"
 
 
 def mask(line):
     """Hide anything secret-looking in a line before it is printed."""
+    line = re.sub(r"(PRIVATE KEY-----).+", r"\1***", line)  # a key can sit on one line
     for _, _, rx in SECRETS:
         line = rx.sub(lambda m: redact(m[0]), line)
     line = ASSIGN_QUOTED.sub(lambda m: m[0].replace(m[3], redact(m[3])), line)
@@ -195,11 +257,14 @@ class Scan:
         self.stacks = set()
         self.notes = []
         self.files_scanned = 0
+        self.tracked = None
+        self.current = {}  # secret in a tracked file -> whether one of those files ships; kept in memory only
+        self.deadline = 0
 
     def rel(self, path):
         return path.relative_to(self.root).as_posix()
 
-    def add(self, check, path, line, note, text=""):
+    def add(self, check, path, line, note, text="", label=None):
         rel = self.rel(path)
         key = (check, rel, line, note)
         if key in self.seen:
@@ -211,6 +276,8 @@ class Scan:
         context = file_context(rel)
         if context:
             lead["context"] = context
+        if label:
+            lead["key_type"] = label
         self.leads.append(lead)
 
     # -- walking --
@@ -242,6 +309,8 @@ class Scan:
             text = raw.decode("utf-8", "replace")
             self.scan_text(path, text)
             self.scan_special(path, raw, text)
+        if self.tracked is not None:
+            self.check_history()
         if "flutter" in self.stacks and not self.signals["dart_obfuscation"]:
             self.notes.append("REV-2: no '--obfuscate' found in any script, CI file or document")
 
@@ -265,32 +334,132 @@ class Scan:
                 ["git", "-C", str(self.root), "ls-files", "-z"],
                 capture_output=True, timeout=30, check=True,
             ).stdout
-            tracked = {p.decode("utf-8", "replace") for p in out.split(b"\0") if p}
+            self.tracked = {p.decode("utf-8", "replace") for p in out.split(b"\0") if p}
         except (OSError, subprocess.SubprocessError):
-            tracked = None
             self.notes.append("not a Git repository: tracked files and history were not checked")
         for path in paths:
-            name, rel = path.name, self.rel(path)
-            if path.suffix in KEYSTORE_EXT or name in ("key.properties", "keystore.properties"):
-                check, what = "SIGN-1", "signing file"
-            elif re.fullmatch(r"\.env(?:\..+)?|.+\.env", name) and not re.search(r"example|sample|template", name):
-                check, what = "SEC-3", "environment file"
-            else:
+            rel, kind = self.rel(path), sensitive_file(path)
+            if not kind:
                 continue
-            if tracked is None:
+            check, what = kind
+            if self.tracked is None:
                 state = "present; Git status unknown"
-            elif rel in tracked:
+            elif rel in self.tracked:
                 state = "TRACKED BY GIT"
             else:
                 state = "present locally, not tracked; check history"
             self.add(check, path, 0, f"{what} {state}")
+
+    # -- git history --
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True, timeout=30)
+
+    def git_log(self, *args):
+        """Stream `git log` over every ref, ignoring user settings that change the output or run programs."""
+        command = [
+            "git", "-C", str(self.root), "-c", "core.quotePath=false", "log", "--all",
+            "--full-history",  # without it Git skips side branches that were merged and cleaned up
+            "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--no-show-signature",
+            "--submodule=short", "--relative", "--format=%x00%h", *args, "--", ".",
+        ]
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        expired = threading.Event()
+        timer = threading.Timer(max(0, self.deadline - time.monotonic()), lambda: (expired.set(), process.kill()))
+        timer.start()
+        try:
+            for raw in process.stdout:
+                yield raw.decode("utf-8", "replace").rstrip("\r\n")
+        finally:
+            timer.cancel()
+            process.stdout.close()
+            code = process.wait()
+        if expired.is_set():
+            note = f"history incomplete: stopped after {HISTORY_SECONDS} seconds"
+            if note not in self.notes:
+                self.notes.append(note)
+        elif code:
+            self.notes.append(f"history incomplete: git log failed with exit code {code}")
+
+    def check_history(self):
+        """Look for secrets that were committed and are no longer in a tracked file."""
+        try:
+            if self.git("config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$").returncode == 0:
+                # Reading old contents here would make Git download them.
+                self.notes.append("history incomplete: partial clone, past contents were not checked")
+                return
+            if self.git("rev-parse", "--is-shallow-repository").stdout.strip() == "true":
+                self.notes.append("history incomplete: shallow clone, older commits are missing")
+            self.deadline = time.monotonic() + HISTORY_SECONDS
+            self.history_files()
+            self.history_contents()
+        except (OSError, subprocess.SubprocessError) as error:
+            self.notes.append(f"history incomplete: {type(error).__name__}")
+
+    def history_files(self):
+        commit, found = "", {}
+        for line in self.git_log("--diff-filter=A", "--name-only"):
+            if line.startswith("\0"):
+                commit = line[1:]
+            elif line and line not in self.tracked and not skipped(line):
+                kind = sensitive_file(PurePosixPath(line))
+                if kind:
+                    found[line] = (*kind, commit)  # the log runs newest first, so the oldest commit wins
+        for rel, (check, what, commit) in found.items():
+            self.add_history(check, rel, 0, f"{what} was committed in the past", commit)
+
+    def history_contents(self):
+        """Read every added line. Changes made only while resolving a merge are not in this output."""
+        found = {}
+        commit = rel = ""
+        number, usable, in_hunk, options = 0, False, False, {}
+        for line in self.git_log("-p", "-U0", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/"):
+            if line.startswith("\0"):
+                commit, usable, in_hunk = line[1:], False, False
+            elif line.startswith("diff --git "):
+                usable = in_hunk = False
+            elif not in_hunk and line.startswith("+++ "):
+                rel = line[4:].rstrip("\t").strip('"')[2:]
+                usable = line != "+++ /dev/null" and wanted(PurePosixPath(rel)) and not skipped(rel)
+                options = secret_options(rel) if usable else {}
+            elif line.startswith("@@ "):
+                in_hunk = True
+                number = int(re.search(r"\+(\d+)", line)[1]) - 1
+            elif in_hunk and line.startswith("+"):
+                number += 1
+                if not usable:
+                    continue
+                for check, note, value in find_secrets(line[1:5001], **options):
+                    key = identity(note, value, rel, line[1:5001])
+                    # SEC-2 keys are public by design, so an old one is not a leak.
+                    if check == "SEC-2":
+                        continue
+                    # Already reported, unless it used to ship and now sits only in a test or example.
+                    if key in self.current and (self.current[key] or file_context(rel)):
+                        continue
+                    # Oldest commit wins, but shipping code is never replaced by a test or example.
+                    if key in found and file_context(rel) and not file_context(found[key][1]):
+                        continue
+                    found[key] = (check, rel, number, note, commit, value)
+        for check, rel, number, note, commit, value in found.values():
+            self.add_history("SIGN-1" if check == "SIGN-1" else "SEC-3", rel, number, f"{note} in Git history", commit, value)
+
+    def add_history(self, check, rel, line, note, commit, value=None):
+        lead = {"check": check, "file": rel, "line": line, "note": note, "commit": commit}
+        if value and not value.startswith("-----"):
+            lead["text"] = redact(value)
+        if file_context(rel):
+            lead["context"] = file_context(rel)
+        if value and key_type([value]):
+            lead["key_type"] = key_type([value])
+        self.leads.append(lead)
 
     # -- generic line scan --
 
     def scan_text(self, path, text):
         ext = path.suffix
         is_env = path.name.startswith(".env") or ext == ".env"
-        bare_ok = is_env or ext in {".properties", ".xcconfig"}
+        options = secret_options(self.rel(path))
         for number, line in enumerate(text.splitlines(), 1):
             if len(line) > 5000:
                 line = line[:5000]
@@ -298,10 +467,9 @@ class Scan:
                 hits = self.signals[key]
                 if len(hits) < 5 and ext != ".md" and rx.search(line):
                     hits.append(f"{self.rel(path)}:{number}")
-            if (ext in {".md", ".html"} and not self.is_asset(path)) or TRANSLATION.search(self.rel(path)):
-                self.scan_secrets(path, number, line, known_only=True)
+            self.scan_secrets(path, number, line, options)
+            if options["known_only"]:
                 continue
-            self.scan_secrets(path, number, line, bare_ok=bare_ok)
             commented = line.lstrip().startswith(COMMENT)
             for check, note, exts, rx in RULES:
                 if ext in exts and not commented and rx.search(line):
@@ -313,30 +481,15 @@ class Scan:
             if CI_HINT.search(line) and "--obfuscate" not in line and ext != ".dart":
                 self.add("REV-2", path, number, "release command without --obfuscate; check whether it continues on other lines", line)
 
-    def is_asset(self, path):
-        return "assets" in path.parts
-
-    def scan_secrets(self, path, number, line, known_only=False, bare_ok=False):
-        found = False
-        for check, name, rx in SECRETS:
-            if rx.search(line):
-                self.add(check, path, number, name, line)
-                found = True
-        if found or known_only:
-            return
-        match = ASSIGN_QUOTED.search(line)
-        value = match[3] if match else None
-        if not match and bare_ok:
-            match = ASSIGN_BARE.search(line)
-            value = match[2] if match else None
-        if not value or PLACEHOLDER.search(value):
-            return
-        if WORDY.match(value) and not (bare_ok and len(value) >= 6 and " " not in value):
-            return
-        if VERSION.match(value) or value.startswith(("http://", "https://", "/", "assets/", "@", "$")):
-            return
-        check = "SIGN-1" if re.search(r"(?i)store_?password|key_?password", match[1]) else "SEC-1"
-        self.add(check, path, number, f"hardcoded value for '{match[1]}'", line)
+    def scan_secrets(self, path, number, line, options):
+        rel, groups = self.rel(path), {}
+        for check, note, value in find_secrets(line, **options):
+            groups.setdefault((check, note), []).append(value)
+            if self.tracked and rel in self.tracked:
+                key = identity(note, value, rel, line)
+                self.current[key] = self.current.get(key, False) or not file_context(rel)
+        for (check, note), values in groups.items():
+            self.add(check, path, number, note, line, key_type(values))
 
     # -- structured files --
 
@@ -511,8 +664,12 @@ class Scan:
     def result(self):
         counts = Counter(lead["check"] for lead in self.leads)
         shown, used = [], Counter()
-        # Shipping code first, so a cap never hides it behind tests.
-        for lead in sorted(self.leads, key=lambda l: ("context" in l, l["check"], l["file"], l["line"])):
+        # Shipping code and known key formats first, so a cap never hides them behind tests and guesses.
+        def order(lead):
+            guess = lead["note"].startswith("hardcoded value")
+            return "key_type" in lead, "context" in lead, guess, lead["check"], lead["file"], lead["line"]
+
+        for lead in sorted(self.leads, key=order):
             used[lead["check"]] += 1
             if used[lead["check"]] <= self.max:
                 shown.append(lead)
@@ -542,6 +699,11 @@ def wanted(path):
         or path.name.startswith(".env")
         or path.name in ("Makefile", "Fastfile", "Podfile", "Jenkinsfile", "Dockerfile")
     )
+
+
+def skipped(rel):
+    """Apply the same folder rules to a path from history as to files on disk."""
+    return any(p in SKIP_DIRS or p.endswith((".xcframework", ".framework")) for p in rel.split("/")[:-1])
 
 
 def file_context(rel):

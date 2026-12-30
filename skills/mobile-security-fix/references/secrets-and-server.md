@@ -36,7 +36,9 @@ git rm --cached path/to/file
 
 Add matching `.gitignore` entries, and commit a `*.example` file with placeholders so teammates know what to create. Move CI copies to the CI system's secret store.
 
-This does not clean history. Rotating is what protects the owner. Rewriting history with `git filter-repo` is optional, needs everyone to clone again, and requires explicit approval.
+If the secret exists only in old commits, there is nothing to remove from the code: the fix is to rotate it.
+
+Untracking a file does not clean history. Rotating is what protects the owner. Rewriting history with `git filter-repo` is optional, needs everyone to clone again, and requires explicit approval.
 
 **Keystores need extra care.** With Play App Signing, a leaked upload key can be reset through Play Console. Without it, the owner should look into Play Console's options for key upgrade. Never delete or regenerate a release keystore. Ask the owner to keep an offline backup of the file and its passwords.
 
