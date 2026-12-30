@@ -30,7 +30,7 @@ Usually NEEDS VERIFICATION without backend code. These matter most, so always tu
 - FAIL: any value that grants server-side privilege, such as payment secret keys, cloud access keys, service account JSON, SMTP passwords, FCM server keys, AI provider keys or signing keys.
 - `.env` bundled as an asset, `--dart-define` and `react-native-config` all end up readable in the app. Obfuscation does not hide strings.
 - Not secrets: Stripe `pk_` keys, Firebase client config, OAuth client IDs for mobile, public keys. Judge those under SEC-2.
-- If the value looks like a test key, lower the severity, but check that the production build does not load a real one the same way.
+- If the value is a test key (the scanner sets `key_type` for the formats it knows), lower the severity, but check that the production build does not load a real one the same way.
 
 **SEC-2 Unrestricted public keys** · Medium · MASVS-STORAGE-1
 - Where to look: `AIza...` keys (Maps, Firebase), Mapbox tokens, Firebase security rules files.
@@ -38,8 +38,13 @@ Usually NEEDS VERIFICATION without backend code. These matter most, so always tu
 - Restrictions live in the provider's console: NEEDS VERIFICATION. Open Firebase rules (`allow read, write: if true`) are a FAIL and High or Critical.
 
 **SEC-3 Secrets in Git history** · High · MASVS-STORAGE-1
-- Where to look: `git log --all --oneline -- '*.env' '*.jks' '*.keystore' '*key.properties' '*service*account*.json'`
-- FAIL: a real secret was committed at any time, even if deleted since. Do not print the contents.
+- Where to look: scanner leads with a `commit` field. They cover secrets removed from tracked files and sensitive files that were deleted. Without Python: `git log --all --full-history --oneline -- '*.env' '*.env.*' '*.jks' '*.keystore' '*.p12' '*.pfx' '*.p8' '*key.properties' '*keystore.properties' '*service*account*.json'`
+- Do not run `git show` or `git log -p` on a hit: that prints the secret. Judge it from the masked prefix, path, note and commit date (`git show -s --format=%cs <commit>`).
+- FAIL: a secret in a live format (`sk_live_`, a private key, a cloud access key), or one the project clearly used, was committed at any time, even if deleted since.
+- NEEDS VERIFICATION: the repository cannot show whether the value is real or still active. The owner checks it in the provider's console. Never try the key.
+- Not a FAIL: leads with `key_type` "documentation sample". For "provider test key", report Low at most and recommend rotating it.
+- A path in `test/` or a name such as "fake" does not prove that a key is harmless. Neither does age: a deleted key works until it is revoked.
+- Never PASS when `notes` contains "history incomplete" or says that history was not checked. Use NEEDS VERIFICATION and give the reason, such as a shallow clone. Secrets added only while resolving a merge are not covered.
 
 ## 3. Data on the device
 
